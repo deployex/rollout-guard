@@ -64,14 +64,15 @@ If you would rather not depend on that, pin to a full commit SHA instead and kee
 | `token` | yes | - | An Agent API token with the `read` scope. |
 | `app` | yes | - | The monitored app's name, as it appears in `GET /v1/apps`. |
 | `version` | yes | - | The version that was just published. |
-| `timeout-seconds` | no | `600` | How long to keep polling a rollout that is neither running everywhere nor ghosted anywhere, before giving up. |
+| `timeout-seconds` | no | `900` | How long to keep polling a rollout that is neither running everywhere nor ghosted anywhere, before giving up. See [How long to wait](#how-long-to-wait). |
 | `poll-interval-seconds` | no | `5` | How long to wait between polls of every host. |
+| `max-unreachable-polls` | no | `0` | How many polls in a row a host may give no HTTP response before the rollout fails with `unreachable`. `0` never fails on it: the host is waited for until `timeout-seconds`. |
 
 ### Outputs
 
 | Output | Description |
 |---|---|
-| `result` | `"running"`, `"ghosted"`, `"timed-out"`, `"unauthorized"`, or `"not-found"`. |
+| `result` | `"running"`, `"ghosted"`, `"timed-out"`, `"unauthorized"`, `"not-found"`, or `"unreachable"`. |
 | `host-statuses` | The last known status of every host, as comma-separated `host=status` pairs. |
 
 ## How it works
@@ -82,10 +83,20 @@ On every poll, `rollout-guard` asks each host in turn for `GET /v1/apps/:name`, 
 - **Running** - every instance of the app on that host is on `version` with status `"running"`.
 - **Pending** - reachable, neither of the above yet. The rollout is still in progress on that host.
 - **Unreachable** - no HTTP response at all. Treated the same as pending, since a host can be briefly unreachable for reasons that have nothing to do with the rollout (a load balancer not yet routing to it, a transient network blip).
+  A host that never answers is something else, a wrong address or a host that is gone: with `max-unreachable-polls` set, that many polls in a row with no answer fail the job with `result: unreachable`, without waiting for the timeout.
 - **Unauthorized** / **not-found** - the token was refused, or the host does not monitor an app by this name. Fails immediately, the same as ghosted: retrying either one for the full timeout would never help.
 
 Once every host reports running, or any host reports ghosted/unauthorized/not-found, `rollout-guard` stops and reports that result.
 Otherwise it waits `poll-interval-seconds` and checks again, until `timeout-seconds` runs out.
+
+## How long to wait
+
+`timeout-seconds` has to be longer than the time DeployEx itself gives a version before it ghosts it, or a bad version shows up here as `timed-out` a moment before the host would have answered `ghosted`:
+
+- **A version that does not hold is ghosted after `deploy_rollback_timeout_ms`** of the application, 10 minutes by default. The default of `timeout-seconds`, 15 minutes, leaves a margin over that default. An application with a longer rollback timeout needs a longer `timeout-seconds`.
+- **Hosts that are connected to each other deploy one at a time.** The last host starts when the others are done, so a rollout that succeeds takes the time of one host times the number of hosts.
+
+The token is given to the scripts through the environment and to `curl` on its standard input, never as an argument, so it does not show in the process list of a runner that other jobs share.
 
 ## What this does not do (yet)
 
@@ -112,6 +123,7 @@ Otherwise it waits `poll-interval-seconds` and checks again, until `timeout-seco
 - A wrong token, and a typo'd app name, each asserted to fail fast with their own distinct `result`, rather than being treated as "still rolling out".
 - A host that starts on the old version and only becomes running a couple of polls later - the one scenario that actually exercises the polling loop, not just a result available on the very first check.
 - A version that never arrives and is never ghosted either, with a short `timeout-seconds`, asserting the job fails with `result: timed-out`.
+- A host that never answers, next to one that runs the version, with `max-unreachable-polls`, asserting the job fails with `result: unreachable` long before the timeout.
 - `shellcheck` against every script, on every push.
 
 ## Releasing

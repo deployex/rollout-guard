@@ -33,16 +33,25 @@ inputs:
       instant - this is how long a still-in-progress deploy gets before
       it is treated as stuck.
     required: false
-    default: "600"
+    default: "900"
   poll-interval-seconds:
     description: "How long to wait between polls of every host."
     required: false
     default: "5"
+  max-unreachable-polls:
+    description: >
+      How many polls in a row a host may give no HTTP response before the
+      rollout is failed with the result "unreachable". "0", the default,
+      never fails on it: an unreachable host is waited for until
+      timeout-seconds, as a host that is still rolling out is.
+    required: false
+    default: "0"
 
 outputs:
   result:
     description: >
-      "running", "ghosted", "timed-out", "unauthorized", or "not-found".
+      "running", "ghosted", "timed-out", "unauthorized", "not-found", or
+      "unreachable".
     value: ${{ steps.check-rollout.outputs.result }}
   host-statuses:
     description: >
@@ -65,12 +74,15 @@ runs:
       shell: bash
       env:
         HOSTS: ${{ inputs.hosts }}
-        TOKEN: ${{ inputs.token }}
+        ROLLOUT_GUARD_TOKEN: ${{ inputs.token }}
         APP: ${{ inputs.app }}
         VERSION: ${{ inputs.version }}
         TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
         POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
-      run: '"${{ github.action_path }}/scripts/check-rollout.sh" "$HOSTS" "$TOKEN" "$APP" "$VERSION" "$TIMEOUT_SECONDS" "$POLL_INTERVAL_SECONDS"'
+        MAX_UNREACHABLE_POLLS: ${{ inputs.max-unreachable-polls }}
+      # The token is not an argument: the scripts read ROLLOUT_GUARD_TOKEN from
+      # the environment, which other processes of the runner cannot list
+      run: '"${{ github.action_path }}/scripts/check-rollout.sh" "$HOSTS" "$APP" "$VERSION" "$TIMEOUT_SECONDS" "$POLL_INTERVAL_SECONDS" "$MAX_UNREACHABLE_POLLS"'
 
     # Runs with always() and guards every value, since a failure in the step
     # above must still produce a summary (showing what's known and that it

@@ -258,3 +258,45 @@ jobs:
             echo "::error::Expected result=timed-out, got '${{ steps.rollout-guard.outputs.result }}'."
             exit 1
           fi
+
+  # A host that never answers must fail with its own result once
+  # max-unreachable-polls is reached, well before timeout-seconds, and not
+  # be waited for as if it were still rolling out.
+  self-test-unreachable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start one healthy host, and nothing on the port of the other
+        run: |
+          state="$RUNNER_TEMP/state-8701.json"
+          echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"1.0.0","status":"running"}],"ghosted_versions":[]}' > "$state"
+          EXPECTED_TOKEN=test-token STATE_FILE="$state" PORT=8701 python3 fixtures/fake-agent-api.py &
+          sleep 1
+
+      - name: rollout-guard (expected to fail - the second host never answers)
+        id: rollout-guard
+        continue-on-error: true
+        uses: ./
+        with:
+          hosts: |
+            http://127.0.0.1:8701
+            http://127.0.0.1:8702
+          token: test-token
+          app: myphoenixapp
+          version: "1.0.0"
+          timeout-seconds: "60"
+          poll-interval-seconds: "1"
+          max-unreachable-polls: "3"
+
+      - name: Assert it failed, with result=unreachable
+        run: |
+          if [ "${{ steps.rollout-guard.outcome }}" != "failure" ]; then
+            echo "::error::Expected the action to fail, got outcome '${{ steps.rollout-guard.outcome }}'."
+            exit 1
+          fi
+          if [ "${{ steps.rollout-guard.outputs.result }}" != "unreachable" ]; then
+            echo "::error::Expected result=unreachable, got '${{ steps.rollout-guard.outputs.result }}'."
+            exit 1
+          fi

@@ -17,6 +17,7 @@ case "$RESULT" in
   timed-out) LINE="❌ timed out before every host was running" ;;
   unauthorized) LINE="❌ a host refused the token" ;;
   not-found) LINE="❌ a host does not monitor this app" ;;
+  unreachable) LINE="❌ a host did not answer" ;;
   *) LINE="⚪ ${OUTCOME} (no result - an earlier step didn't get this far)" ;;
 esac
 
