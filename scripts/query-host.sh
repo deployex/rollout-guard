@@ -11,17 +11,22 @@ set -euo pipefail
 #
 # Never fails on its own: an app mid-rollout, or a host that is briefly
 # unreachable, is data for the caller to act on, not a script error.
+#
+# The token comes from the environment (ROLLOUT_GUARD_TOKEN), not from an
+# argument, and reaches curl on its stdin: the arguments of a process are
+# readable by every other process of the machine, which on a self-hosted
+# runner shared between jobs is not only this job.
 HOST="$1"
-TOKEN="$2"
-APP="$3"
-VERSION="$4"
+APP="$2"
+VERSION="$3"
+TOKEN="${ROLLOUT_GUARD_TOKEN:?ROLLOUT_GUARD_TOKEN is not set}"
 
 body_file=$(mktemp)
 trap 'rm -f "$body_file"' EXIT
 
 status=$(curl -s -o "$body_file" -w '%{http_code}' --max-time 10 \
-  -H "Authorization: Bearer ${TOKEN}" \
-  "${HOST%/}/v1/apps/${APP}") || status="000"
+  -H @- \
+  "${HOST%/}/v1/apps/${APP}" <<< "Authorization: Bearer ${TOKEN}") || status="000"
 
 case "$status" in
   200)
