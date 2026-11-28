@@ -1,0 +1,260 @@
+name: Self-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# No job here pushes, comments, or uploads anything - every job only checks
+# out the repository and runs this action against a fake Agent API it starts
+# itself. See relup-guard-elixir's ci.yml for why this block exists at all.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck scripts/*.sh
+
+  # Two hosts, both already serving the target version as running: the
+  # simplest case, and the one every other scenario below is a variation of.
+  self-test-running:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start two fake hosts, both already running 1.0.0
+        run: |
+          for port in 8101 8102; do
+            state="$RUNNER_TEMP/state-${port}.json"
+            echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"1.0.0","status":"running"}],"ghosted_versions":[]}' > "$state"
+            EXPECTED_TOKEN=test-token STATE_FILE="$state" PORT="$port" \
+              python3 fixtures/fake-agent-api.py &
+          done
+          sleep 1
+
+      - name: rollout-guard
+        id: rollout-guard
+        uses: ./
+        with:
+          hosts: |
+            http://127.0.0.1:8101
+            http://127.0.0.1:8102
+          token: test-token
+          app: myphoenixapp
+          version: "1.0.0"
+          timeout-seconds: "10"
+          poll-interval-seconds: "1"
+
+      - name: Assert result is running
+        if: steps.rollout-guard.outputs.result != 'running'
+        run: |
+          echo "::error::Expected result=running, got '${{ steps.rollout-guard.outputs.result }}'."
+          exit 1
+
+  # One host already ghosted the version: must fail fast (well under the
+  # timeout), not just eventually time out the way an un-rolled-out version
+  # would. Ghosted is a verdict, not a "still waiting" state.
+  self-test-ghosted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start one healthy host and one that ghosted the version
+        run: |
+          state1="$RUNNER_TEMP/state-8201.json"
+          echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"1.0.0","status":"running"}],"ghosted_versions":[]}' > "$state1"
+          EXPECTED_TOKEN=test-token STATE_FILE="$state1" PORT=8201 python3 fixtures/fake-agent-api.py &
+
+          state2="$RUNNER_TEMP/state-8202.json"
+          echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"0.9.0","status":"running"}],"ghosted_versions":["1.0.0"]}' > "$state2"
+          EXPECTED_TOKEN=test-token STATE_FILE="$state2" PORT=8202 python3 fixtures/fake-agent-api.py &
+          sleep 1
+
+      - name: rollout-guard (expected to fail - 1.0.0 is ghosted on the second host)
+        id: rollout-guard
+        continue-on-error: true
+        uses: ./
+        with:
+          hosts: |
+            http://127.0.0.1:8201
+            http://127.0.0.1:8202
+          token: test-token
+          app: myphoenixapp
+          version: "1.0.0"
+          timeout-seconds: "60"
+          poll-interval-seconds: "1"
+
+      - name: Assert it failed fast, with result=ghosted
+        run: |
+          if [ "${{ steps.rollout-guard.outcome }}" != "failure" ]; then
+            echo "::error::Expected the action to fail, got outcome '${{ steps.rollout-guard.outcome }}'."
+            exit 1
+          fi
+          if [ "${{ steps.rollout-guard.outputs.result }}" != "ghosted" ]; then
+            echo "::error::Expected result=ghosted, got '${{ steps.rollout-guard.outputs.result }}'."
+            exit 1
+          fi
+
+  # A wrong token must fail fast too, with its own result, distinct from a
+  # rollout that is simply still in progress - retrying it for the full
+  # timeout would never help.
+  self-test-unauthorized:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start a host that expects a different token
+        run: |
+          state="$RUNNER_TEMP/state-8301.json"
+          echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"1.0.0","status":"running"}],"ghosted_versions":[]}' > "$state"
+          EXPECTED_TOKEN=the-real-token STATE_FILE="$state" PORT=8301 python3 fixtures/fake-agent-api.py &
+          sleep 1
+
+      - name: rollout-guard (expected to fail - wrong token)
+        id: rollout-guard
+        continue-on-error: true
+        uses: ./
+        with:
+          hosts: http://127.0.0.1:8301
+          token: wrong-token
+          app: myphoenixapp
+          version: "1.0.0"
+          timeout-seconds: "60"
+          poll-interval-seconds: "1"
+
+      - name: Assert it failed fast, with result=unauthorized
+        run: |
+          if [ "${{ steps.rollout-guard.outcome }}" != "failure" ]; then
+            echo "::error::Expected the action to fail, got outcome '${{ steps.rollout-guard.outcome }}'."
+            exit 1
+          fi
+          if [ "${{ steps.rollout-guard.outputs.result }}" != "unauthorized" ]; then
+            echo "::error::Expected result=unauthorized, got '${{ steps.rollout-guard.outputs.result }}'."
+            exit 1
+          fi
+
+  # A typo'd app name must fail fast too, with its own result distinct from
+  # "still rolling out".
+  self-test-not-found:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start a host that does not monitor the app being checked
+        run: |
+          state="$RUNNER_TEMP/state-8401.json"
+          echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"1.0.0","status":"running"}],"ghosted_versions":[]}' > "$state"
+          EXPECTED_TOKEN=test-token STATE_FILE="$state" PORT=8401 python3 fixtures/fake-agent-api.py &
+          sleep 1
+
+      - name: rollout-guard (expected to fail - no such app on this host)
+        id: rollout-guard
+        continue-on-error: true
+        uses: ./
+        with:
+          hosts: http://127.0.0.1:8401
+          token: test-token
+          app: not-the-right-app
+          version: "1.0.0"
+          timeout-seconds: "60"
+          poll-interval-seconds: "1"
+
+      - name: Assert it failed fast, with result=not-found
+        run: |
+          if [ "${{ steps.rollout-guard.outcome }}" != "failure" ]; then
+            echo "::error::Expected the action to fail, got outcome '${{ steps.rollout-guard.outcome }}'."
+            exit 1
+          fi
+          if [ "${{ steps.rollout-guard.outputs.result }}" != "not-found" ]; then
+            echo "::error::Expected result=not-found, got '${{ steps.rollout-guard.outputs.result }}'."
+            exit 1
+          fi
+
+  # The one scenario that actually exercises polling, not just a terminal
+  # state on the first check: the host starts pending (old version still
+  # running) and only becomes running a couple of polls in, the way a real
+  # rollout actually looks.
+  self-test-becomes-running:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start a host still on the old version
+        run: |
+          state="$RUNNER_TEMP/state-8501.json"
+          echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"0.9.0","status":"running"}],"ghosted_versions":[]}' > "$state"
+          EXPECTED_TOKEN=test-token STATE_FILE="$state" PORT=8501 python3 fixtures/fake-agent-api.py &
+          sleep 1
+          ( sleep 3
+            echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"1.0.0","status":"running"}],"ghosted_versions":[]}' > "$state"
+          ) &
+
+      - name: rollout-guard
+        id: rollout-guard
+        uses: ./
+        with:
+          hosts: http://127.0.0.1:8501
+          token: test-token
+          app: myphoenixapp
+          version: "1.0.0"
+          timeout-seconds: "30"
+          poll-interval-seconds: "1"
+
+      - name: Assert result is running
+        if: steps.rollout-guard.outputs.result != 'running'
+        run: |
+          echo "::error::Expected result=running, got '${{ steps.rollout-guard.outputs.result }}'."
+          exit 1
+
+  # A version that never shows up and is never ghosted either must time out,
+  # not hang forever - the only failure mode that actually waits out the
+  # full timeout-seconds, so it is kept short here.
+  self-test-timeout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start a host that never moves off the old version
+        run: |
+          state="$RUNNER_TEMP/state-8601.json"
+          echo '{"app":"myphoenixapp","replicas":1,"instances":[{"version":"0.9.0","status":"running"}],"ghosted_versions":[]}' > "$state"
+          EXPECTED_TOKEN=test-token STATE_FILE="$state" PORT=8601 python3 fixtures/fake-agent-api.py &
+          sleep 1
+
+      - name: rollout-guard (expected to fail - 1.0.0 never arrives)
+        id: rollout-guard
+        continue-on-error: true
+        uses: ./
+        with:
+          hosts: http://127.0.0.1:8601
+          token: test-token
+          app: myphoenixapp
+          version: "1.0.0"
+          timeout-seconds: "5"
+          poll-interval-seconds: "1"
+
+      - name: Assert it failed, with result=timed-out
+        run: |
+          if [ "${{ steps.rollout-guard.outcome }}" != "failure" ]; then
+            echo "::error::Expected the action to fail, got outcome '${{ steps.rollout-guard.outcome }}'."
+            exit 1
+          fi
+          if [ "${{ steps.rollout-guard.outputs.result }}" != "timed-out" ]; then
+            echo "::error::Expected result=timed-out, got '${{ steps.rollout-guard.outputs.result }}'."
+            exit 1
+          fi

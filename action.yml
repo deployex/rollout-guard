@@ -1,0 +1,87 @@
+name: "rollout-guard"
+description: "Checks a DeployEx rollout actually reached every host, and fails the pipeline when a version is ghosted."
+author: "Thiago Esteves"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  hosts:
+    description: >
+      Base URL of every DeployEx Agent API to check, one per line, e.g.
+      "http://10.0.1.11:5002". Each host answers for itself only - with
+      several DeployEx connected, a pod ghosts a bad version on its own,
+      so checking one host says nothing about the others.
+    required: true
+  token:
+    description: >
+      A DeployEx Agent API token with the read scope. Pass it from a
+      secret, never a literal - it is sent as a bearer token and never
+      logged by this action, but a literal in the workflow file is
+      visible to anyone who can read the file.
+    required: true
+  app:
+    description: "The monitored app's name, as it appears in GET /v1/apps."
+    required: true
+  version:
+    description: "The version that was just published, to check for."
+    required: true
+  timeout-seconds:
+    description: >
+      How long to keep polling before giving up on a version that never
+      finished rolling out (and was not ghosted either). A rollout is not
+      instant - this is how long a still-in-progress deploy gets before
+      it is treated as stuck.
+    required: false
+    default: "600"
+  poll-interval-seconds:
+    description: "How long to wait between polls of every host."
+    required: false
+    default: "5"
+
+outputs:
+  result:
+    description: >
+      "running", "ghosted", "timed-out", "unauthorized", or "not-found".
+    value: ${{ steps.check-rollout.outputs.result }}
+  host-statuses:
+    description: >
+      The last known status of every host, as comma-separated
+      host=status pairs.
+    value: ${{ steps.check-rollout.outputs.host-statuses }}
+
+runs:
+  using: "composite"
+  steps:
+    # Every input used below is passed through env: and read back as a shell
+    # variable rather than interpolated straight into run:. A ${{ }}
+    # expression substituted directly into a run: script is attacker-controlled
+    # template injection if any caller ever feeds it a value derived from PR
+    # content - GitHub's own security hardening guide for Actions calls this
+    # out explicitly. github.action_path is a runner-provided, non-attacker-
+    # controlled context, so it is exempt.
+    - name: Check rollout
+      id: check-rollout
+      shell: bash
+      env:
+        HOSTS: ${{ inputs.hosts }}
+        TOKEN: ${{ inputs.token }}
+        APP: ${{ inputs.app }}
+        VERSION: ${{ inputs.version }}
+        TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
+      run: '"${{ github.action_path }}/scripts/check-rollout.sh" "$HOSTS" "$TOKEN" "$APP" "$VERSION" "$TIMEOUT_SECONDS" "$POLL_INTERVAL_SECONDS"'
+
+    # Runs with always() and guards every value, since a failure in the step
+    # above must still produce a summary (showing what's known and that it
+    # failed), and must never itself mask that failure by erroring out.
+    - name: Write job summary
+      if: always()
+      shell: bash
+      env:
+        APP: ${{ inputs.app }}
+        VERSION: ${{ inputs.version }}
+        RESULT: ${{ steps.check-rollout.outputs.result }}
+        HOST_STATUSES: ${{ steps.check-rollout.outputs.host-statuses }}
+        OUTCOME: ${{ steps.check-rollout.outcome }}
+      run: '"${{ github.action_path }}/scripts/write-summary.sh" "$APP" "$VERSION" "$RESULT" "$HOST_STATUSES" "$OUTCOME"'
