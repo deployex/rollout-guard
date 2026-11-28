@@ -11,6 +11,9 @@ DeployEx's own [Agent API guide](https://github.com/deployex/deployex/blob/main/
 
 `rollout-guard` polls every host until the version is running everywhere, one of them ghosts it, or a timeout is reached - never on a single check, and never on just one host.
 
+A ghosted version was never serving anything: DeployEx never stops the previous one until the new one passes its readiness check, so there is no user-facing outage to react to here.
+Failing the job matters so `current.json` does not stay pointed at code that will never run - not to avert an outage, since there isn't one.
+
 ## Prerequisites
 
 - The [Agent API](https://github.com/deployex/deployex/blob/main/guides/docs/agent-api/README.md) turned on (`agent_api.enabled: true` in `deployex.yaml`) on every host being checked.
@@ -103,9 +106,10 @@ The token is given to the scripts through the environment and to `curl` on its s
 - **Publish the release.**
   Writing the tarball to release storage and updating `current.json` is already handled outside DeployEx today (per-cloud publish scripts, `devops/docker/publish-app.sh` for the container trial), and is specific to where your releases live.
   `rollout-guard` starts after that step, it does not replace it.
-- **Roll back on a ghosted version.**
+- **Write `current.json` back on a ghosted version.**
   `rollout-guard` reports that a version was ghosted and fails the job; it does not write the previous version back to `current.json` itself.
   What "the previous version" means is a property of your release storage, not of the Agent API this action calls.
+  Nothing about this is a "rollback" in the usual sense - the application was never affected, see [Why](#why).
 - **Discover hosts.**
   No DNS lookup, no Kubernetes API, no `peers_dns_query` resolution - `hosts` is given explicitly by the calling pipeline.
 - **Verify a hot upgrade actually applies.**
